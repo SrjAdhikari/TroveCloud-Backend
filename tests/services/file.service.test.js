@@ -10,6 +10,7 @@ import {
 } from "../../src/services/file/reservation.service.js";
 import {
 	MAX_EXPIRED_FILES_PER_SWEEP,
+	settleExpiredPendingFiles,
 } from "../../src/services/file/expirySweep.service.js";
 import {
 	initiateUpload,
@@ -995,6 +996,57 @@ describe("deleteFile refuses a live reservation", () => {
 		expect(await File.findById(mint.fileId)).toBeNull();
 		expect((await Directory.findById(root._id).lean()).size).toBe(0);
 	});
+
+	it("does not refund a cancelled reservation a second time", async () => {
+		const user = await createTestUser();
+		const root = await createTestDirectory(user._id);
+		await upload(root._id, user._id, "kept.txt", "hello"); // 5
+		const mint = await initiateUpload(
+			root._id,
+			user._id,
+			"cancelled.txt",
+			500,
+			1_000_000,
+		);
+		await trackObjectKey(mint.fileId);
+		await cancelUpload(mint.fileId, user._id);
+		await expire(mint.fileId);
+
+		await deleteFile(mint.fileId, user._id);
+
+		expect(await File.findById(mint.fileId)).toBeNull();
+		expect(await dirStats(root._id)).toEqual({ size: 5, fileCount: 1 });
+	});
+
+	it("does not refund twice when a cancel lands between its read and its delete", async () => {
+		const user = await createTestUser();
+		const root = await createTestDirectory(user._id);
+		await upload(root._id, user._id, "kept.txt", "hello"); // 5
+		const mint = await initiateUpload(
+			root._id,
+			user._id,
+			"raced.txt",
+			500,
+			1_000_000,
+		);
+		await trackObjectKey(mint.fileId);
+		await expire(mint.fileId);
+
+		const findOne = File.findOne.bind(File);
+		vi.spyOn(File, "findOne").mockImplementationOnce((...args) => ({
+			select: (fields) => ({
+				lean: async () => {
+					const unrefunded = await findOne(...args).select(fields).lean();
+					await cancelUpload(mint.fileId, user._id);
+					return unrefunded;
+				},
+			}),
+		}));
+
+		await deleteFile(mint.fileId, user._id);
+
+		expect(await dirStats(root._id)).toEqual({ size: 5, fileCount: 1 });
+	});
 });
 
 describe("updateFile scopes renames to ready files", () => {
@@ -1706,9 +1758,13 @@ describe("initiateUpload sweeps expired files only when quota rejects", () => {
 		await expire(abandoned.fileId);
 
 		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-		vi.spyOn(File, "find").mockImplementationOnce(() => {
-			throw new Error("mongo down");
-		});
+		const find = File.find.bind(File);
+		// Every mint first clears lapsed cancelled rows; only the quota sweep after it fails.
+		vi.spyOn(File, "find")
+			.mockImplementationOnce(find)
+			.mockImplementationOnce(() => {
+				throw new Error("mongo down");
+			});
 
 		// A broken sweep must not turn a plain 400 into an opaque 500.
 		await expect(
@@ -1784,7 +1840,8 @@ describe("initiateUpload sweeps expired files only when quota rejects", () => {
 			initiateUpload(root._id, user._id, "fresh.txt", 100, 10 ** 9),
 		).rejects.toThrow("mongo down");
 
-		expect(find).not.toHaveBeenCalled();
+		// The only lookup is the cancelled-row cleanup every mint runs.
+		expect(find.mock.calls.every(([filter]) => filter.refundedAt)).toBe(true);
 		expect((await File.findById(abandoned.fileId).lean()).status).toBe("pending");
 		expect(await dirStats(root._id)).toEqual({ size: 300, fileCount: 1 });
 	});
@@ -1965,7 +2022,7 @@ describe("the expiry sweep decides by the object, not by the deadline", () => {
 		expect(await dirStats(root._id)).toEqual({ size: 1800, fileCount: 3 });
 	});
 
-	it("promotes a cancelled reservation whose object turned up, rather than refunding it", async () => {
+	it("still promotes a row cancelled before cancel refunded, since its bytes stayed counted", async () => {
 		const user = await createTestUser({ storageLimit: 1000 });
 		const root = await createTestDirectory(user._id);
 		const body = "late bytes"; // 10
@@ -1979,23 +2036,16 @@ describe("the expiry sweep decides by the object, not by the deadline", () => {
 		);
 		const objectKey = await trackObjectKey(mint.fileId);
 
-		// Backdated so the cancel's own shortened deadline is already behind us.
+		// The shape an older cancel left behind: cancelledAt and a lapsed deadline, no refundedAt.
 		await File.updateOne(
 			{ _id: mint.fileId },
 			{
 				$set: {
-					createdAt: new Date(
-						Date.now() -
-							UPLOAD_URL_TTL_SECONDS * 1000 -
-							ONE_MINUTE_MS -
-							ONE_MINUTE_MS,
-					),
+					cancelledAt: new Date(),
+					uploadExpiresAt: new Date(Date.now() - ONE_MINUTE_MS),
 				},
 			},
-			{ overwriteImmutable: true, timestamps: false },
 		);
-
-		await cancelUpload(mint.fileId, user._id);
 
 		// The PUT the client walked away from completes anyway.
 		await putObject(objectKey, Readable.from([body]), {
@@ -2545,7 +2595,7 @@ describe("cancelUpload", () => {
 		expect(cancelled.objectKey).toBeUndefined();
 	});
 
-	it("is idempotent: a second cancel resolves and changes nothing", async () => {
+	it("is idempotent: a second cancel resolves and refunds nothing more", async () => {
 		const user = await createTestUser();
 		const root = await createTestDirectory(user._id);
 
@@ -2570,7 +2620,11 @@ describe("cancelUpload", () => {
 		expect(afterSecond.uploadExpiresAt.getTime()).toBe(
 			afterFirst.uploadExpiresAt.getTime(),
 		);
-		expect(await dirStats(root._id)).toEqual({ size: 500, fileCount: 1 });
+		expect(afterSecond.refundedAt.getTime()).toBe(
+			afterFirst.refundedAt.getTime(),
+		);
+		// Refunded once, not twice.
+		expect(await dirStats(root._id)).toEqual({ size: 0, fileCount: 0 });
 	});
 
 	it("returns 404, not 403, for a reservation owned by someone else", async () => {
@@ -2686,12 +2740,13 @@ describe("cancelUpload", () => {
 		);
 	});
 
-	it("keeps the bytes reserved: a cancel is not a refund", async () => {
+	it("refunds the reserved bytes to the ancestor chain in the same call", async () => {
 		const user = await createTestUser({ storageLimit: 1000 });
 		const root = await createTestDirectory(user._id);
+		const sub = await createTestDirectory(user._id, { parentDirId: root._id });
 
 		const mint = await initiateUpload(
-			root._id,
+			sub._id,
 			user._id,
 			"hog.txt",
 			1000,
@@ -2701,51 +2756,11 @@ describe("cancelUpload", () => {
 
 		await cancelUpload(mint.fileId, user._id);
 
-		// The presigned URL is still mintable, so refunding now would let it
-		// land bytes nothing accounts for — an unlimited-storage bypass.
+		expect(await dirStats(sub._id)).toEqual({ size: 0, fileCount: 0 });
+		expect(await dirStats(root._id)).toEqual({ size: 0, fileCount: 0 });
 		await expect(
-			initiateUpload(root._id, user._id, "next.txt", 1, user.storageLimit),
-		).rejects.toMatchObject({ code: "STORAGE_LIMIT_EXCEEDED", statusCode: 400 });
-
-		expect(await dirStats(root._id)).toEqual({ size: 1000, fileCount: 1 });
-	});
-
-	it("holds the bytes past the URL's own TTL, so a slow PUT cannot outrun the refund", async () => {
-		const user = await createTestUser({ storageLimit: 1000 });
-		const root = await createTestDirectory(user._id);
-
-		const mint = await initiateUpload(
-			root._id,
-			user._id,
-			"slow.txt",
-			1000,
-			user.storageLimit,
-		);
-		await trackObjectKey(mint.fileId);
-
-		// A second past createdAt + TTL. The URL was signed after the row was
-		// written, so it outlives that deadline and a PUT admitted under it can
-		// still be streaming — refunding here is the bypass.
-		await File.updateOne(
-			{ _id: mint.fileId },
-			{
-				$set: {
-					createdAt: new Date(
-						Date.now() - UPLOAD_URL_TTL_SECONDS * 1000 - 1000,
-					),
-				},
-			},
-			{ overwriteImmutable: true, timestamps: false },
-		);
-
-		await cancelUpload(mint.fileId, user._id);
-
-		await expect(
-			initiateUpload(root._id, user._id, "next.txt", 1, user.storageLimit),
-		).rejects.toMatchObject({ code: "STORAGE_LIMIT_EXCEEDED", statusCode: 400 });
-
-		expect(await File.findById(mint.fileId)).not.toBeNull();
-		expect(await dirStats(root._id)).toEqual({ size: 1000, fileCount: 1 });
+			initiateUpload(root._id, user._id, "next.txt", 1000, user.storageLimit),
+		).resolves.toMatchObject({ uploadUrl: expect.any(String) });
 	});
 
 	it("blocks a confirm that lost the race, sparing the object it would have promoted", async () => {
@@ -2791,15 +2806,13 @@ describe("cancelUpload", () => {
 		const row = await File.findById(mint.fileId).lean();
 		expect(row.status).toBe("pending");
 		expect(row.cancelledAt).toBeInstanceOf(Date);
+		// The sweep owns the object; the cancel already refunded its bytes.
 		expect(await objectExists(objectKey)).toBe(true);
-		expect(await dirStats(root._id)).toEqual({
-			size: body.length,
-			fileCount: 1,
-		});
+		expect(await dirStats(root._id)).toEqual({ size: 0, fileCount: 0 });
 	});
 
-	it("hands the bytes back through the sweep once the shortened window lapses", async () => {
-		const user = await createTestUser({ storageLimit: 1000 });
+	it("a new upload discards lapsed cancelled rows and their late objects, even with quota to spare", async () => {
+		const user = await createTestUser({ storageLimit: 10 ** 9 });
 		const root = await createTestDirectory(user._id);
 
 		const mint = await initiateUpload(
@@ -2842,17 +2855,17 @@ describe("cancelUpload", () => {
 			user.storageLimit,
 		);
 
+		// Otherwise mint → cancel → PUT anyway, never hitting quota, piles up uncounted objects.
 		expect(await File.findById(mint.fileId)).toBeNull();
 		expect(await File.findById(fresh.fileId)).not.toBeNull();
-
-		// The sweep, not the cancel, is what drops the object.
 		expect(await objectExists(objectKey)).toBe(false);
 		expect(await dirStats(root._id)).toEqual({ size: 1000, fileCount: 1 });
 	});
 
-	it("leaves a promoted row's object in place when a sweep lands on the cancelled row", async () => {
+	it("discards a refunded row whose object landed: no promotion, no second refund", async () => {
 		const user = await createTestUser({ storageLimit: 1000 });
 		const root = await createTestDirectory(user._id);
+		const kept = await upload(root._id, user._id, "kept.txt", "hello"); // 5
 		const body = "landed first"; // 12
 
 		const mint = await initiateUpload(
@@ -2888,21 +2901,44 @@ describe("cancelUpload", () => {
 
 		await cancelUpload(mint.fileId, user._id);
 
-		// The sweep runs in exactly the gap a cancel-side delete would have raced.
-		await expect(
-			initiateUpload(root._id, user._id, "fresh.txt", 1000, user.storageLimit),
-		).rejects.toMatchObject({ code: "STORAGE_LIMIT_EXCEEDED" });
+		await settleExpiredPendingFiles(user._id);
 
-		const promoted = await File.findById(mint.fileId).lean();
-		expect(promoted.status).toBe("ready");
-		expect(promoted.cancelledAt).toBeUndefined();
+		// Promoting would store bytes the cancel already refunded: free storage.
+		expect(await File.findById(mint.fileId)).toBeNull();
+		expect(await objectExists(objectKey)).toBe(false);
+		expect(await objectExists(kept.objectKey)).toBe(true);
+		expect(await dirStats(root._id)).toEqual({ size: 5, fileCount: 1 });
+	});
 
-		// A ready, quota-counted, listable row with nothing behind it is the bug.
-		expect(await objectExists(objectKey)).toBe(true);
-		expect(await dirStats(root._id)).toEqual({
-			size: body.length,
-			fileCount: 1,
-		});
+	it("does not refund twice when a cancel lands between the sweep's read and its delete", async () => {
+		const user = await createTestUser({ storageLimit: 1000 });
+		const root = await createTestDirectory(user._id);
+		await upload(root._id, user._id, "kept.txt", "hello"); // 5
+
+		const mint = await initiateUpload(
+			root._id,
+			user._id,
+			"raced.txt",
+			500,
+			user.storageLimit,
+		);
+		await trackObjectKey(mint.fileId);
+		await expire(mint.fileId);
+
+		const find = File.find.bind(File);
+		vi.spyOn(File, "find").mockImplementationOnce((...args) => ({
+			limit: (n) => ({
+				lean: async () => {
+					const unrefunded = await find(...args).limit(n).lean();
+					await cancelUpload(mint.fileId, user._id);
+					return unrefunded;
+				},
+			}),
+		}));
+
+		await settleExpiredPendingFiles(user._id);
+
+		expect(await dirStats(root._id)).toEqual({ size: 5, fileCount: 1 });
 	});
 });
 

@@ -100,12 +100,14 @@ export const deleteFile = async (fileId, userId) => {
 	const mongooseSession = await mongoose.startSession();
 	try {
 		await mongooseSession.withTransaction(async () => {
+			// A cancelled upload already gave its bytes back. The filter keeps a cancel landing after the read from refunding twice.
+			const refunded = Boolean(file.refundedAt);
 			const { deletedCount } = await File.deleteOne(
-				{ _id: fileId, userId },
+				{ _id: fileId, userId, refundedAt: { $exists: refunded } },
 				{ session: mongooseSession },
 			);
 
-			if (deletedCount === 1) {
+			if (deletedCount === 1 && !refunded) {
 				await updateAncestorDirectoryStats(
 					file.parentDirId,
 					{ bytes: -file.size, files: -1 },

@@ -61,6 +61,11 @@ const fileSchema = {
 				description:
 					"When the client gave the upload up; blocks a late confirm, absent once ready",
 			},
+			refundedAt: {
+				bsonType: "date",
+				description:
+					"When cancel refunded the reserved bytes; the sweep discards such a row",
+			},
 			userId: {
 				bsonType: "objectId",
 				description:

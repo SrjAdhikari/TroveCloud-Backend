@@ -16,7 +16,10 @@ import {
 	hardDeleteUser,
 	restoreUser,
 } from "../../../src/services/admin/user.service.js";
-import { initiateUpload } from "../../../src/services/file/upload.service.js";
+import {
+	initiateUpload,
+	cancelUpload,
+} from "../../../src/services/file/upload.service.js";
 import {
 	uploadFileFromServer,
 } from "../../../src/services/file/serverUpload.service.js";
@@ -400,6 +403,47 @@ describe("admin/user.service — hardDeleteUser", () => {
 		// with it rather than leaving it stranded on a user who is gone.
 		await hardDeleteUser(superadmin, victim._id);
 
+		expect(await getObjectMetadata(objectKey)).toBeNull();
+		expect(await File.countDocuments({ userId: victim._id })).toBe(0);
+	});
+
+	it("leaves a cancelled upload out of the tally but still removes its object", async () => {
+		const superadmin = await createTestUser({ role: ROLES.SUPERADMIN });
+		const victim = await createTestUser();
+		const dir = await createTestDirectory(victim._id);
+		await createTestFile(victim._id, dir._id, { size: 200 });
+		const body = "late bytes";
+
+		const mint = await initiateUpload(
+			dir._id,
+			victim._id,
+			"cancelled.bin",
+			body.length,
+			10 ** 6,
+		);
+		const { objectKey } = await File.findById(mint.fileId).select("+objectKey").lean();
+		track(objectKey);
+		await cancelUpload(mint.fileId, victim._id);
+
+		// The PUT the client gave up on lands anyway.
+		const response = await fetch(mint.uploadUrl, {
+			method: "PUT",
+			headers: {
+				"Content-Type": mint.contentType,
+				"Content-Length": String(body.length),
+			},
+			body,
+		});
+		expect(response.ok).toBe(true);
+
+		const tally = await hardDeleteUser(superadmin, victim._id);
+
+		// Cancel already took these bytes off the user's quota.
+		expect(tally).toEqual({
+			filesDeleted: 1,
+			directoriesDeleted: 1,
+			bytesFreed: 200,
+		});
 		expect(await getObjectMetadata(objectKey)).toBeNull();
 		expect(await File.countDocuments({ userId: victim._id })).toBe(0);
 	});

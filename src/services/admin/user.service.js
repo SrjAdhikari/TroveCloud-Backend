@@ -347,8 +347,9 @@ export const hardDeleteUser = async (caller, targetId) => {
 
 	try {
 		await mongooseSession.withTransaction(async () => {
+			// Cancelled uploads already gave their bytes back, so the tally matches the user's quota.
 			const fileAgg = await File.aggregate([
-				{ $match: { userId: userObjectId } },
+				{ $match: { userId: userObjectId, refundedAt: { $exists: false } } },
 				{
 					$group: {
 						_id: null,
