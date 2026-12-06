@@ -13,6 +13,7 @@ import {
 	matchSizeAndType,
 } from "./reservation.service.js";
 import { checkQuota, reserveQuotaWithReclaim } from "./quota.service.js";
+import { settleExpiredPendingFiles } from "./expirySweep.service.js";
 import { updateAncestorDirectoryStats } from "../directory.service.js";
 
 import {
@@ -155,6 +156,10 @@ export const initiateUpload = async (
 		}
 	};
 
+	// Cancel refunds before its URL dies, so a late PUT can land uncounted. Clearing those on every
+	// mint keeps a mint → cancel → PUT loop from storing more than the rate limit allows per window.
+	await settleExpiredPendingFiles(userId, undefined, { refundedOnly: true });
+
 	await reserveQuotaWithReclaim(userId, reserveQuota);
 
 	let uploadUrl;
@@ -254,7 +259,7 @@ export const confirmUpload = async (fileId, userId) => {
 	return updatedFile;
 };
 
-// Only marks the upload as cancelled and ends its time early. The cleanup job later gives the space back and deletes the stored file.
+// Gives the space back now and ends the upload's time early. The URL can still write until then, so the sweep later deletes anything it stored.
 export const cancelUpload = async (fileId, userId) => {
 	const file = await File.findOne({ _id: fileId, userId }).lean();
 
@@ -274,23 +279,56 @@ export const cancelUpload = async (fileId, userId) => {
 		file.createdAt.getTime() + UPLOAD_URL_TTL_SECONDS * 1000 + ONE_MINUTE_MS,
 	);
 
-	// $min only ever moves the deadline earlier, so a repeated or late cancel cannot extend the file's window.
-	const cancelledFile = await File.findOneAndUpdate(
-		{ _id: file._id, userId, status: "pending" },
-		{
-			$min: { uploadExpiresAt: shortenedExpiry },
-			$set: { cancelledAt: new Date() },
-		},
-		{ new: true },
-	).lean();
+	let cancelledFile;
+	const mongooseSession = await mongoose.startSession();
+	try {
+		await mongooseSession.withTransaction(async () => {
+			const now = new Date();
 
-	if (!cancelledFile) {
-		throw new AppError(
-			"This upload has already been completed.",
-			BAD_REQUEST,
-			UPLOAD_ALREADY_CONFIRMED,
-		);
+			// $min only ever moves the deadline earlier, so a late cancel cannot extend the file's window.
+			// Requiring no refundedAt means only one cancel ever refunds.
+			cancelledFile = await File.findOneAndUpdate(
+				{
+					_id: file._id,
+					userId,
+					status: "pending",
+					refundedAt: { $exists: false },
+				},
+				{
+					$min: { uploadExpiresAt: shortenedExpiry },
+					$set: { cancelledAt: now, refundedAt: now },
+				},
+				{ new: true, session: mongooseSession },
+			).lean();
+
+			if (!cancelledFile) return;
+
+			await updateAncestorDirectoryStats(
+				cancelledFile.parentDirId,
+				{ bytes: -cancelledFile.size, files: -1 },
+				mongooseSession,
+			);
+		});
+	} finally {
+		await mongooseSession.endSession();
 	}
 
-	return cancelledFile;
+	if (cancelledFile) return cancelledFile;
+
+	const existingFile = await File.findOne({ _id: file._id, userId }).lean();
+
+	if (!existingFile) {
+		throw new AppError("File not found", NOT_FOUND, FILE_NOT_FOUND);
+	}
+
+	// A repeated cancel: already refunded, so nothing more to do.
+	if (existingFile.status === "pending" && existingFile.refundedAt) {
+		return existingFile;
+	}
+
+	throw new AppError(
+		"This upload has already been completed.",
+		BAD_REQUEST,
+		UPLOAD_ALREADY_CONFIRMED,
+	);
 };

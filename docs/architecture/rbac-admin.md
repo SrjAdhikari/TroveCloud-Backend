@@ -222,7 +222,7 @@ Hard delete. Irreversible. Removes user + all their data from the DB and R2.
      - `Directory.deleteMany({ userId })`
      - `User.deleteOne({ _id: userId })`
   2. **After commit:** delete the user's stored objects from R2 via `removeObjects`. If an object delete fails: log a warning, leave orphans for manual cleanup (DB is source of truth).
-- **Response:** `{ filesDeleted, directoriesDeleted, bytesFreed }` (tallied during the transaction so the response itself gives the admin a confirmation of what was wiped).
+- **Response:** `{ filesDeleted, directoriesDeleted, bytesFreed }` (tallied during the transaction so the response itself gives the admin a confirmation of what was wiped). Cancelled uploads (`refundedAt`) are left out of `filesDeleted` and `bytesFreed` because cancel already took them off the quota; their objects are still removed.
 
 ### `POST /api/admin/users/:id/restore` — **superadmin only**
 Reverse a soft-delete. Mirror image of `DELETE /admin/users/:id/soft-delete`.

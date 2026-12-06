@@ -50,6 +50,9 @@ const fileSchema = new Schema(
 		cancelledAt: {
 			type: Date,
 		},
+		refundedAt: {
+			type: Date,
+		},
 		objectKey: {
 			type: String,
 			required: true,
