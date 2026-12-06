@@ -53,3 +53,13 @@
 - Prefer inline named exports when a module exposes multiple public functions, values, constants, types, or interfaces; do not collect them in a trailing `export { ... }` block.
 - Preserve the existing `//* relative/path.ts[x]` file-path header convention when adding or moving source files.
 - Run relevant tests, typecheck, and/or build checks before claiming a change is complete.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on this repo, via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context: root `GLOSSARY.md` (created lazily) + `docs/adr/`. See `docs/agents/domain.md`.
