@@ -20,6 +20,7 @@ Please navigate to the specific domain you need below:
 
 - [`0001-cloudflare-r2-for-object-storage.md`](./adr/0001-cloudflare-r2-for-object-storage.md) - Why Cloudflare R2 was chosen for user file storage, which providers were rejected, and the trade-offs accepted.
 - [`0002-browser-direct-uploads-with-quota-reservation.md`](./adr/0002-browser-direct-uploads-with-quota-reservation.md) - Why the browser uploads straight to R2, how quota survives the server not seeing the bytes, and why there is no local-disk driver.
+- [`0003-refund-reserved-bytes-on-upload-cancel.md`](./adr/0003-refund-reserved-bytes-on-upload-cancel.md) - Why cancel refunds reserved bytes immediately and how the sweep discards a late upload instead of promoting it.
 
 ### 📂 [Authentication](./authentication)
 

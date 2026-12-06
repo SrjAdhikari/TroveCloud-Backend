@@ -13,7 +13,7 @@ The File upload logic adheres to the Controller-Service pattern, with authentica
 - **Authentication (`src/middlewares/auth.middleware.js`)**: Applied router-wide via `fileRouter.use(authenticate)`. Every file endpoint requires a valid session — unauthenticated requests are rejected before reaching any controller.
 - **Middleware (`src/middlewares/validate.middleware.js`)**: `validateId` is registered via `router.param()` on both `id` and `parentDirId`. `validateBody(initiateUploadSchema)` validates and sanitises the request body before the controller runs.
 - **Controller (`src/controllers/file.controller.js`)**: Extracts route parameters and body fields, delegates to the Service layer. Contains zero business logic or database access.
-- **Service (`src/services/file/upload.service.js`)**: Verifies parent-directory ownership, generates the object key, enforces the quota inside a transaction, presigns the upload URL, later verifies the stored object before promoting the file, and on cancel shortens the reservation window instead of refunding it.
+- **Service (`src/services/file/upload.service.js`)**: Verifies parent-directory ownership, generates the object key, enforces the quota inside a transaction, presigns the upload URL, later verifies the stored object before promoting the file, and on cancel refunds the reservation at once while keeping the row for the sweep to discard.
 - **R2 library (`src/lib/r2.js`)**: Owns the S3 client, the legal key shapes, and the presign helpers. No other module talks to Cloudflare directly.
 
 ---
@@ -30,7 +30,7 @@ An upload is three steps, and the file exists as a database row for all of them:
 
 The row is created at step 1, not step 3. That is what makes the quota enforceable: the bytes are counted against the user the moment the upload is authorised, before they exist.
 
-A fourth endpoint sits off to the side of that line. `POST /api/files/:id/cancel` is for the upload the user walks away from: it closes the reservation window early, but it does **not** refund the bytes and does **not** touch the stored object — see [Cancelling an upload](#4-cancel-an-upload).
+A fourth endpoint sits off to the side of that line. `POST /api/files/:id/cancel` is for the upload the user walks away from: it refunds the bytes at once and closes the reservation window early, but it does **not** touch the stored object — see [Cancelling an upload](#4-cancel-an-upload).
 
 ---
 
@@ -88,7 +88,7 @@ The client `PUT`s the file to `uploadUrl` with exactly the `Content-Type` return
   3. If the row is already `ready`: returns it when the object still matches (confirm is **idempotent** and safe to retry), otherwise throws `UPLOAD_ALREADY_CONFIRMED`.
   4. No object at the key ⇒ `UPLOAD_INCOMPLETE`. A mismatch ⇒ `UPLOAD_OBJECT_MISMATCH`.
   5. Otherwise a single-document compare-and-set flips `status` to `ready` and unsets `uploadExpiresAt`. The filter also requires `cancelledAt: { $exists: false }`, so a cancel that landed between the read above and this write cannot be promoted away. A single-document update is already atomic, so this needs no transaction.
-  6. If that compare-and-set matches nothing, the row is re-read: a `cancelledAt` on it ⇒ `UPLOAD_CANCELLED` (409). The object behind a cancelled row belongs to the sweep, which is the only path that can promote it while keeping its bytes counted.
+  6. If that compare-and-set matches nothing, the row is re-read: a `cancelledAt` on it ⇒ `UPLOAD_CANCELLED` (409). The object behind a cancelled row belongs to the sweep.
   7. The object key never travels back in the response.
 
 ### 4. Cancel an Upload
@@ -100,9 +100,9 @@ The client `PUT`s the file to `uploadUrl` with exactly the `Content-Type` return
   1. Loads the file with `File.findOne({ _id, userId })`. Nothing matched ⇒ `FILE_NOT_FOUND` (404), whether the file is absent or belongs to another user. The two are deliberately indistinguishable, so cancel cannot be used to probe for someone else's file ids. The object key is never selected, because cancel has no use for it.
   2. A row that is not `pending` ⇒ `UPLOAD_ALREADY_CONFIRMED` (400). This is the lookup's job rather than the compare-and-set's: a single scoped update cannot tell "no such file" from "already finished", and the two deserve different answers.
   3. Computes the shortened deadline — `createdAt + UPLOAD_URL_TTL_SECONDS + ONE_MINUTE_MS`, roughly six minutes. The margin is not padding; see [Why the shortened deadline is not just the presign TTL](#why-the-shortened-deadline-is-not-just-the-presign-ttl).
-  4. A compare-and-set scoped to `{ _id, userId, status: "pending" }` applies `$min` to `uploadExpiresAt` **and** sets `cancelledAt`, in one atomic update. `$min` only ever moves the deadline earlier, so a repeated or late cancel cannot extend a reservation; `cancelledAt` is what stops a late `confirmUpload` promoting the row out from under the cancel.
-  5. The compare-and-set matching nothing means `confirmUpload` won the race in between ⇒ `UPLOAD_ALREADY_CONFIRMED` (400) again, and the same message.
-  6. Returns the updated row. **Nothing else happens.** The row is kept, the bytes stay counted, and the stored object is left exactly where it is — see [Why cancel does not refund](#why-cancel-does-not-refund) and [Why cancel does not delete the object](#why-cancel-does-not-delete-the-object).
+  4. In one transaction: a compare-and-set scoped to `{ _id, userId, status: "pending", refundedAt: { $exists: false } }` applies `$min` to `uploadExpiresAt` and sets both `cancelledAt` and `refundedAt`; if it matched, the row's `size` and one file are subtracted from the ancestor chain. `$min` only ever moves the deadline earlier, so a late cancel cannot extend the window; `cancelledAt` stops a late `confirmUpload`; requiring no `refundedAt` means only one cancel ever refunds.
+  5. The compare-and-set matching nothing ⇒ the row is re-read. Still `pending` with `refundedAt` ⇒ a repeated cancel, returned as-is (idempotent, no second refund). Gone ⇒ `FILE_NOT_FOUND` (404). Otherwise `confirmUpload` won the race ⇒ `UPLOAD_ALREADY_CONFIRMED` (400).
+  6. Returns the updated row. The row is kept and the stored object is left where it is — see [Why cancel can refund](#why-cancel-can-refund) and [Why cancel does not delete the object](#why-cancel-does-not-delete-the-object).
 
 - **Response:**
   ```json
@@ -120,6 +120,7 @@ The client `PUT`s the file to `uploadUrl` with exactly the `Content-Type` return
       "status": "pending",
       "uploadExpiresAt": "...",
       "cancelledAt": "...",
+      "refundedAt": "...",
       "createdAt": "...",
       "updatedAt": "...",
       "__v": 0
@@ -127,15 +128,13 @@ The client `PUT`s the file to `uploadUrl` with exactly the `Content-Type` return
   }
   ```
 
-  A **success** response carrying `"status": "pending"` and a still-live `uploadExpiresAt` is the point, not a leak: it is the client's proof that the row survived and its bytes are still counted against the quota. The deadline in it is the shortened one, so a client that wants to show the user when the space comes back can read it straight off the response.
+  The row stays `"status": "pending"` until the sweep discards it, but its bytes are already off the quota by the time the response arrives. The client should refresh storage usage after this call settles.
 
-The sweep settles the row on the first storage-usage read or quota rejection after that deadline passes — refunding the bytes and dropping the object if the bytes never landed, promoting the row if they did — so the quota returns in roughly six minutes rather than the twenty to sixty-five minutes a lapsed reservation otherwise runs to.
+The sweep discards the row on the first mint, storage-usage read, or quota rejection after the shortened deadline passes: the row is deleted and any object that landed is dropped, with no change to the ancestor counters.
 
 #### Why cancel does not delete the object
 
-Cancel commits a deadline that may already be in the past: a client that gives up six minutes after starting gets a `$min` that lands behind `now`. The row is therefore sweep-eligible the instant the update commits, and a sweep running in that gap will `HEAD` the object, find the bytes there, and promote the row to `ready`.
-
-If cancel deleted the object after winning its compare-and-set, it would be deleting the object out from under that promotion — leaving a `ready`, quota-counted, listable file with nothing behind it. Handing the whole object lifecycle to the sweep removes the race by construction rather than by timing: exactly one path decides whether an object is garbage, and it decides by looking.
+The presigned URL can still write until the shortened deadline. An object cancel deleted could be written again a moment later by a `PUT` still in flight, with nothing left to clean it up once the row is gone. Leaving the object to the sweep, which only acts after the URL is dead, means exactly one path decides whether an object is garbage, and it decides after nothing more can land.
 
 #### Why the shortened deadline is not just the presign TTL
 
@@ -144,13 +143,11 @@ The extra `ONE_MINUTE_MS` of margin is there because `createdAt + UPLOAD_URL_TTL
 - `createdAt` is stamped inside the reservation transaction, but `presignPut` runs after that transaction commits — so the URL's clock starts after the row's.
 - A presigned PUT is authorised when its request is signed, not when its body finishes. Bytes can still be landing after the TTL has technically elapsed.
 
-Refund the reservation inside either gap and a client gets storage that nothing counts. The margin keeps the refund strictly behind the last moment a PUT can still be streaming, which is the same reason the reservation outlives the URL in the first place.
+Discard the row inside either gap and a late `PUT` lands an object no row names. The margin keeps the discard strictly behind the last moment a PUT can still be streaming.
 
-#### A cancelled row can still become a file
+#### A cancelled row never becomes a file
 
-`cancelledAt` blocks the **live** `confirmUpload` call. It deliberately does not block sweep promotion: because cancel leaves the object alone, a `PUT` that completed anyway still has its bytes in storage when the sweep looks, and the sweep promotes the row rather than refunding it — refunding bytes that are sitting in storage is exactly the bypass this design exists to prevent.
-
-The visible consequence is worth stating plainly: a confirm that loses the race to a cancel gets a `409 UPLOAD_CANCELLED`, and yet that same file may later appear as `ready`. That is intended, not a glitch — the alternative is either losing the user's bytes or giving away untracked storage.
+`cancelledAt` blocks `confirmUpload` with `409 UPLOAD_CANCELLED`, and `refundedAt` stops the sweep promoting the row: a `PUT` that completed anyway is deleted, because its bytes were already refunded and keeping it would be storage nothing counts ([ADR-0003](../adr/0003-refund-reserved-bytes-on-upload-cancel.md)). A row cancelled before refunds existed carries `cancelledAt` without `refundedAt`; its bytes are still counted, so the sweep still promotes it if its object landed.
 
 `DELETE /api/files/:id` is a different endpoint and is unchanged by this: it still refuses a live reservation with `409 UPLOAD_IN_PROGRESS`. Cancel is how a client closes that window; delete is how it removes a file that already exists.
 
@@ -180,11 +177,13 @@ The quota and its per-category usage breakdown are surfaced to the frontend via 
 
 A presigned URL cannot be revoked. Once it has been handed out, anyone holding it can store an object at that key until it expires. So the document that tracks the upload must outlive the URL — if confirm refunded the bytes on a failed check, a client could mint, deliberately fail confirm to get its quota back, then complete the held PUT anyway, repeating until the bucket filled. Every failure path therefore leaves the reservation in place and lets it expire on its own schedule.
 
-### Why cancel does not refund
+### Why cancel can refund
 
-Cancel obeys the same constraint from the other end. A client that could mint a reservation and hand the bytes straight back would have an unlimited-storage bypass: mint, cancel, then complete the `PUT` with the URL it still holds — the object lands, nothing counts it, repeat. So cancel does one thing only: it shortens the window, and leaves the bookkeeping to the sweep.
+Cancel faces the same constraint, and accepts a bounded version of it ([ADR-0003](../adr/0003-refund-reserved-bytes-on-upload-cancel.md)). A client can mint, cancel to get the bytes back, then complete the `PUT` with the URL it still holds. That object sits in storage uncounted until the row's window lapses and a sweep discards it. Three things bound it:
 
-The consequence is deliberate: a client that cancels and then completes the `PUT` inside the remaining window is **promoted**, not punished. The promotion comes from the sweep rather than from confirm — a cancelled row carries `cancelledAt`, which `confirmUpload` refuses — but the outcome is the one that matters: the object is there, so the row becomes `ready` and the bytes stay counted. That is the same path that already serves an honest user whose confirm failed on a flaky connection.
+- The signed `Content-Length` caps each object at its declared size.
+- Every `initiateUpload` first runs `settleExpiredPendingFiles(userId, undefined, { refundedOnly: true })`, so a repeated mint → cancel → PUT loop clears its own lapsed rows and can hold at most what the upload rate limit allows within one window.
+- The row keeps naming the object, so the sweep (not a bucket scan) is what finds it.
 
 ### Settling lapsed reservations
 
@@ -196,23 +195,25 @@ The consequence is deliberate: a client that cancels and then completes the `PUT
 - **absent** — the object is missing or does not match ⇒ the row is deleted, its bytes and file count subtracted from the ancestor chain, and the row returned so its object can be dropped afterwards.
 - **unknown** — the lookup itself failed ⇒ the row is **skipped entirely**, neither promoted nor refunded, and left for the next sweep.
 
+A row with `refundedAt` (cancelled, bytes already given back) is never promoted: on **present** or **absent** it is deleted with no change to the ancestor counters, and returned so its object is dropped. On **unknown** it is skipped like any other.
+
 Only deleted rows come back from the sweep. A promoted row's object is a file the user now has, so dropping it would be destroying their data.
 
 Seven details carry the design:
 
-- **On the upload path it runs on rejection, not on arrival.** Both `initiateUpload` and `uploadFileFromServer` open their quota-checked transaction first; only a `STORAGE_LIMIT_EXCEEDED` triggers the sweep, and only if the sweep actually freed rows is that transaction retried — exactly once, after which the real error stands. A caller can pass `reclaim: false` to `uploadFileFromServer` to skip the sweep; Drive import does so after its first quota rejection in a request. A user with headroom pays nothing on the upload path at all; a genuinely full user pays one indexed query.
+- **On the upload path it runs on rejection, not on arrival.** Both `initiateUpload` and `uploadFileFromServer` open their quota-checked transaction first; only a `STORAGE_LIMIT_EXCEEDED` triggers the sweep, and only if the sweep actually freed rows is that transaction retried — exactly once, after which the real error stands. A caller can pass `reclaim: false` to `uploadFileFromServer` to skip the sweep; Drive import does so after its first quota rejection in a request. The exception is refunded rows: `initiateUpload` settles those on every mint (`refundedOnly: true`), see [Why cancel can refund](#why-cancel-can-refund). A user with headroom pays one indexed query per mint for that; a genuinely full user pays one more.
 - **It also runs on every storage-usage read.** `getStorageUsage` awaits `settleExpiredPendingFiles(userId)` — the same sweep plus the post-commit object removal — before it reads the root size, so a lapsed or cancelled reservation does not sit in `used` indefinitely for a user who never hits their limit. The sweep swallows its own errors, so a fault there leaves `used` at its current figure rather than failing the read.
 - **The storage lookups happen outside the transaction.** `classifyExpiredObjects` `HEAD`s the expired rows first and hands the transaction a finished map, so the transaction never waits on the network. A round trip per row inside it would spend its time limit on latency. The fan-out is a flat `Promise.all` bounded by the feeding query's `.limit(MAX_EXPIRED_FILES_PER_SWEEP)`, so at most 25 lookups are ever in flight; each row's failure resolves to its own verdict rather than rejecting the batch.
 - **A lookup that fails proves nothing, so its row is left alone.** `getObjectMetadata` returns `null` for a genuine 404, so a *throw* means a real fault — an R2 5xx, a reset connection, a request past its timeout — not an absent object. Skipping is strictly safer than either alternative: the bytes stay reserved, so there is no bypass, and the object survives, so there is no data loss. Refunding on a failed lookup would let one R2 brownout destroy every completed-but-unconfirmed upload in the batch.
 - **The caller's own in-flight row is spared.** `releaseExpiredFiles(userId, excludedFileId)` adds `_id: { $ne: excludedFileId }` when given an id. `uploadFileFromServer` passes its own `fileId`, because a server-side transfer can outlive its own one-hour claim and would otherwise sweep the row for the object it is still writing. `initiateUpload` passes nothing, deliberately: the sweep runs between its two reservation attempts, and the first attempt's transaction aborted, so no row with that id exists to protect.
-- **Its own transaction, committed before the retry opens one.** The refund never shares a transaction with the reservation it is meant to unblock, so the quota check that rejected the first attempt cannot roll the refund back along with itself. Both branches are re-scoped to `{ _id, userId, status: "pending" }`, so a row another request has already settled is skipped rather than acted on twice.
+- **Its own transaction, committed before the retry opens one.** The refund never shares a transaction with the reservation it is meant to unblock, so the quota check that rejected the first attempt cannot roll the refund back along with itself. Both branches are re-scoped to `{ _id, userId, status: "pending" }` plus the `refundedAt` state the sweep read, so a row another request has already settled, or a cancel that landed after the read, is skipped rather than acted on twice.
 - **Capped at `MAX_EXPIRED_FILES_PER_SWEEP` (25) per call.** A user with a backlog drains it across several usage reads or rejected uploads instead of paying for the whole sweep on one request. If the sweep aborts, the returned list is discarded rather than acted on — deleting an object for a row the rollback restored would leave a live document naming a key with nothing behind it.
 
-Cancel is what makes this timely for the case users actually notice. Left alone, a reservation runs to a deadline between twenty and sixty-five minutes out; cancelled, it lapses about six minutes after the row was created, so the next storage-usage read or the next upload that hits the quota can settle it.
+Left alone, a reservation runs to a deadline between twenty and sixty-five minutes out. A cancelled one is refunded immediately and its row lapses about six minutes after creation, so the next mint or storage-usage read discards it.
 
 Objects that no document names at all — the residue of a failure between writing the object and keeping the row that names it — are not reclaimed here. Finding them is a whole-bucket scan rather than a per-user query, so it cannot ride on a request; a trigger for it is tracked separately.
 
-`deleteFile` follows the same rule from the other direction: its refund is guarded on `deletedCount === 1`, so a delete that races another delete of the same file returns cleanly without decrementing the ancestor chain a second time.
+`deleteFile` follows the same rule from the other direction: its refund is guarded on `deletedCount === 1`, so a delete that races another delete of the same file returns cleanly without decrementing the ancestor chain a second time. A lapsed row with `refundedAt` is deleted without touching the ancestor chain at all, and the delete filters on the `refundedAt` state it read, so a cancel landing in between cannot be refunded twice.
 
 ---
 
